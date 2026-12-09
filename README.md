@@ -8,7 +8,7 @@
 ```sh
 cd neuroscan-ui
 python3 -m venv --system-site-packages .venv   # needs TensorFlow 2.17 installed
-.venv/bin/pip install "tf-keras~=2.17.0"
+.venv/bin/pip install "tf-keras~=2.17.0" reportlab
 ./run.sh                                       # → http://127.0.0.1:8000
 ```
 

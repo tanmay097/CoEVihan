@@ -21,9 +21,11 @@ import base64
 import io
 import json
 import mimetypes
+import secrets
 import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -31,6 +33,8 @@ import numpy as np
 import tensorflow as tf
 from matplotlib import colormaps
 from PIL import Image
+
+from report import build_report
 
 HERE = Path(__file__).resolve().parent
 BACKEND_DIR = Path(os.environ.get("TRAN10_DIR", HERE.parent / "Tran10")).resolve()
@@ -65,6 +69,11 @@ def ordinal_to_label(pred, thresholds):
 MODELS = []
 GRAD_MODEL = None
 LOCK = threading.Lock()
+
+# Recent analyses kept in memory so a PDF report can be generated from the
+# exact server-side result (not from data echoed back by the browser).
+RESULTS = OrderedDict()
+MAX_RESULTS = 100
 
 
 def load_models():
@@ -126,10 +135,14 @@ def gradcam(img_input):
     return h
 
 
-def to_png_b64(arr_uint8):
+def to_png(arr_uint8):
     buf = io.BytesIO()
     Image.fromarray(arr_uint8).save(buf, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    return buf.getvalue()
+
+
+def to_png_b64(png: bytes):
+    return "data:image/png;base64," + base64.b64encode(png).decode()
 
 
 def analyse(raw: bytes):
@@ -161,7 +174,9 @@ def analyse(raw: bytes):
         x1, y1 = min(IMG_SIZE, xs.max() + 1 + pad), min(IMG_SIZE, ys.max() + 1 + pad)
         box = [x / IMG_SIZE for x in (x0, y0, x1 - x0, y1 - y0)]
 
-    return {
+    png_input = to_png((grey * 255).astype(np.uint8))
+    png_overlay = to_png(overlay)
+    result = {
         "label": pred_label,
         "class_name": CLASS_NAMES[pred_label],
         "confidence": round(confidence, 2),
@@ -177,13 +192,34 @@ def analyse(raw: bytes):
             for seed, p in zip(SEEDS, per_model)
         ],
         "images": {
-            "input": to_png_b64((grey * 255).astype(np.uint8)),
-            "overlay": to_png_b64(overlay),
-            "heatmap": to_png_b64(heat_rgba),
+            "input": to_png_b64(png_input),
+            "overlay": to_png_b64(png_overlay),
+            "heatmap": to_png_b64(to_png(heat_rgba)),
         },
         "focus_box": box,
         "elapsed_ms": int((time.time() - t0) * 1000),
     }
+    return result, png_input, png_overlay
+
+
+def remember(result, png_input, png_overlay, file_name, truth):
+    rid = "NS-" + time.strftime("%Y%m%d") + "-" + secrets.token_hex(3).upper()
+    RESULTS[rid] = {
+        "id": rid,
+        "created": time.time(),
+        "result": result,
+        "png_input": png_input,
+        "png_overlay": png_overlay,
+        "file_name": file_name,
+        "truth": truth if truth in CLASS_NAMES else None,
+    }
+    while len(RESULTS) > MAX_RESULTS:
+        RESULTS.popitem(last=False)
+    return rid
+
+
+def header_text(value, limit=160):
+    return urllib.parse.unquote(value or "").strip()[:limit] or None
 
 
 def list_samples(per_class=4):
@@ -245,6 +281,22 @@ class Handler(BaseHTTPRequestHandler):
             })
         if path == "/api/samples":
             return self._json(200, {"samples": list_samples()})
+        if path.startswith("/api/report/"):
+            entry = RESULTS.get(path[len("/api/report/"):])
+            if not entry:
+                return self._json(404, {"error": "This scan is no longer on the server. Run the analysis again to get a report."})
+            try:
+                pdf = build_report(entry, CLASS_NAMES, SEEDS, BEST_T, IMG_SIZE)
+            except Exception as e:  # noqa: BLE001
+                return self._json(500, {"error": f"Report generation failed: {e}"})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(pdf)))
+            self.send_header("Content-Disposition", f'attachment; filename="NeuroScan-{entry["id"]}.pdf"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(pdf)
+            return
         if path.startswith("/samples/"):
             return self._file(TEST_DIR, path[len("/samples/"):])
         if path in ("/", ""):
@@ -262,7 +314,12 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         try:
             with LOCK:
-                result = analyse(raw)
+                result, png_input, png_overlay = analyse(raw)
+                result["id"] = remember(
+                    result, png_input, png_overlay,
+                    header_text(self.headers.get("X-File-Name")),
+                    header_text(self.headers.get("X-Ground-Truth")),
+                )
         except tf.errors.InvalidArgumentError:
             return self._json(415, {"error": "That file isn't a readable JPG or PNG image."})
         except Exception as e:  # noqa: BLE001
@@ -276,7 +333,7 @@ def main():
     print("Warming up…")
     blank = io.BytesIO()
     Image.new("L", (IMG_SIZE, IMG_SIZE)).save(blank, format="PNG")
-    analyse(blank.getvalue())
+    analyse(blank.getvalue())  # warm-up, not stored
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"\n  NeuroScan UI ready → http://{HOST}:{PORT}\n")
     try:

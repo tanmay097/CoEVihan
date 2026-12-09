@@ -25,6 +25,7 @@ const state = {
   filter: "all",
   busy: false,
   currentSample: null,
+  current: null, // { d, fileName }
 };
 
 // ── Status ────────────────────────────────────────────────────
@@ -72,7 +73,7 @@ function setMode(mode) {
 }
 
 // ── Analysis ──────────────────────────────────────────────────
-async function analyse(blob, { previewUrl, truth = null, sampleKey = null } = {}) {
+async function analyse(blob, { previewUrl, truth = null, sampleKey = null, fileName = null } = {}) {
   if (state.busy) return;
   state.busy = true;
   state.currentSample = sampleKey;
@@ -88,7 +89,11 @@ async function analyse(blob, { previewUrl, truth = null, sampleKey = null } = {}
   try {
     const r = await fetch("/api/predict", {
       method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
+      headers: {
+        "Content-Type": "application/octet-stream",
+        ...(fileName && { "X-File-Name": encodeURIComponent(fileName) }),
+        ...(truth && { "X-Ground-Truth": encodeURIComponent(truth) }),
+      },
       body: blob,
     });
     const data = await r.json().catch(() => ({ error: `Server returned ${r.status}.` }));
@@ -107,6 +112,9 @@ async function analyse(blob, { previewUrl, truth = null, sampleKey = null } = {}
 
 function render(d, truth) {
   const names = state.classNames;
+  state.current = d;
+  $("report-id").textContent = d.id ? `ID ${d.id}` : "";
+  $("report-error").hidden = true;
   $("img-input").src = d.images.input;
   $("img-overlay").src = d.images.overlay;
 
@@ -290,7 +298,7 @@ function renderSamples() {
             ariaLabel: `Analyse sample labelled ${s.class_name}`,
             onclick: async () => {
               const blob = await (await fetch(s.url)).blob();
-              analyse(blob, { previewUrl: s.url, truth: s.class_name, sampleKey: s.url });
+              analyse(blob, { previewUrl: s.url, truth: s.class_name, sampleKey: s.url, fileName: `${s.class_name}/${s.file}` });
               if (matchMedia("(max-width: 960px)").matches) $("main").scrollIntoView({ behavior: "smooth" });
             },
           },
@@ -316,7 +324,36 @@ function acceptFile(file) {
     $("error-text").textContent = "Please choose a JPG or PNG image.";
     return show("result-error");
   }
-  analyse(file);
+  analyse(file, { fileName: file.name || "Pasted image" });
+}
+
+async function getReport() {
+  const btn = $("get-report");
+  const d = state.current;
+  if (!d?.id || btn.getAttribute("aria-busy") === "true") return;
+  btn.setAttribute("aria-busy", "true");
+  btn.querySelector(".btn-label").textContent = "Generating…";
+  $("report-error").hidden = true;
+  try {
+    const r = await fetch(`/api/report/${encodeURIComponent(d.id)}`);
+    if (!r.ok) {
+      const e = await r.json().catch(() => ({}));
+      throw new Error(e.error || `Server returned ${r.status}.`);
+    }
+    const url = URL.createObjectURL(await r.blob());
+    const a = el("a", { href: url, download: `NeuroScan-${d.id}.pdf` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (err) {
+    $("report-error").textContent =
+      err instanceof TypeError ? "Can't reach the server. Is run.sh still running?" : err.message;
+    $("report-error").hidden = false;
+  } finally {
+    btn.setAttribute("aria-busy", "false");
+    btn.querySelector(".btn-label").textContent = "Get Report";
+  }
 }
 
 function wire() {
@@ -380,6 +417,8 @@ function wire() {
     $("elapsed").textContent = "";
     $("file").click();
   });
+
+  $("get-report").addEventListener("click", getReport);
 
   $("clear-history").addEventListener("click", () => {
     state.history = [];
